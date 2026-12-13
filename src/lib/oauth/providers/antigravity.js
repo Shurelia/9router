@@ -1,4 +1,9 @@
 import { ANTIGRAVITY_CONFIG, getOAuthClientMetadata } from "../constants/oauth.js";
+import {
+  ANTIGRAVITY_ONBOARD_ATTEMPTS,
+  ANTIGRAVITY_ONBOARD_POLL_MS,
+  ANTIGRAVITY_ONBOARD_TIMEOUT_MS,
+} from "open-sse/config/appConstants.js";
 
 const antigravity = {
   config: ANTIGRAVITY_CONFIG,
@@ -42,10 +47,10 @@ const antigravity = {
     const loadHeaders = {
       "Authorization": `Bearer ${tokens.access_token}`,
       "Content-Type": "application/json",
-      "User-Agent": "antigravity",
+      "User-Agent": ANTIGRAVITY_CONFIG.loadCodeAssistUserAgent,
       "x-request-source": "local",
     };
-    const metadata = { ideType: "ANTIGRAVITY" };
+    const metadata = getOAuthClientMetadata();
 
     // Fetch user info
     const userInfoRes = await fetch(`${ANTIGRAVITY_CONFIG.userInfoUrl}?alt=json`, {
@@ -56,85 +61,62 @@ const antigravity = {
     });
     const userInfo = userInfoRes.ok ? await userInfoRes.json() : {};
 
-    // Invoke Cloud Code Assist control plane
+    // Load Code Assist to get project ID and tier
     let projectId = "";
+    let tierId = "legacy-tier";
     try {
-      const loadRes = await fetch("https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist", {
+      const loadRes = await fetch(ANTIGRAVITY_CONFIG.loadCodeAssistEndpoint, {
         method: "POST",
         headers: loadHeaders,
         body: JSON.stringify({ metadata }),
+        signal: AbortSignal.timeout(ANTIGRAVITY_ONBOARD_TIMEOUT_MS),
       });
-
       if (loadRes.ok) {
         const data = await loadRes.json();
-        if (Array.isArray(data.ineligibleTiers)) {
-          for (const tier of data.ineligibleTiers) {
-            if (tier.validationUrl) {
-              console.warn(`[Antigravity] Account requires verification. Validation URL: ${tier.validationUrl}`);
+        projectId = data.cloudaicompanionProject?.id || data.cloudaicompanionProject || "";
+        if (Array.isArray(data.allowedTiers)) {
+          for (const tier of data.allowedTiers) {
+            if (tier.isDefault && tier.id) {
+              tierId = tier.id.trim();
+              break;
             }
-          }
-        }
-
-        if (typeof data.cloudaicompanionProject === "string") {
-          projectId = data.cloudaicompanionProject.trim();
-        } else if (data.cloudaicompanionProject && typeof data.cloudaicompanionProject === "object" && data.cloudaicompanionProject.id) {
-          projectId = data.cloudaicompanionProject.id.trim();
-        }
-
-        // If response does not contain currentTier, onboard user to free-tier
-        if (!data.currentTier) {
-          try {
-            const onboardRes = await fetch("https://daily-cloudcode-pa.googleapis.com/v1internal:onboardUser", {
-              method: "POST",
-              headers: loadHeaders,
-              body: JSON.stringify({ tierId: "free-tier", metadata }),
-            });
-
-            if (onboardRes.ok) {
-              const onboardData = await onboardRes.json();
-              if (onboardData.done !== true && onboardData.name) {
-                const opName = onboardData.name;
-                const opPath = opName.startsWith("v1internal/")
-                  ? opName.slice("v1internal/".length)
-                  : (opName.startsWith("/") ? opName.slice(1) : opName);
-                const opUrl = `https://daily-cloudcode-pa.googleapis.com/v1internal/${opPath}`;
-                const startTime = Date.now();
-                while (Date.now() - startTime < 30000) {
-                  await new Promise(r => setTimeout(r, 1000));
-                  try {
-                    const pollRes = await fetch(opUrl, { headers: loadHeaders });
-                    if (pollRes.ok) {
-                      const pollData = await pollRes.json();
-                      if (pollData.done === true) break;
-                    }
-                  } catch (_) {
-                    // continue polling on transient network failure
-                  }
-                }
-              }
-
-              // Re-fetch loadCodeAssist to acquire provisioned cloudaicompanionProject
-              const refetchRes = await fetch("https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist", {
-                method: "POST",
-                headers: loadHeaders,
-                body: JSON.stringify({ metadata }),
-              });
-              if (refetchRes.ok) {
-                const refetchData = await refetchRes.json();
-                if (typeof refetchData.cloudaicompanionProject === "string") {
-                  projectId = refetchData.cloudaicompanionProject.trim();
-                } else if (refetchData.cloudaicompanionProject && typeof refetchData.cloudaicompanionProject === "object" && refetchData.cloudaicompanionProject.id) {
-                  projectId = refetchData.cloudaicompanionProject.id.trim();
-                }
-              }
-            }
-          } catch (onboardError) {
-            console.error("[Antigravity] Onboarding error:", onboardError);
           }
         }
       }
     } catch (e) {
-      console.error("[Antigravity] Failed to load code assist:", e);
+      console.log("Failed to load code assist:", e);
+    }
+
+    // An account that never signed in to the Antigravity IDE has no Cloud Code
+    // project yet, and the API answers 403 until one exists. onboardUser is what
+    // the IDE runs on first launch, so run it whenever loadCodeAssist came back
+    // empty and keep whatever project id the operation settles with.
+    if (!projectId) {
+      for (let attempt = 0; attempt < ANTIGRAVITY_ONBOARD_ATTEMPTS; attempt++) {
+        try {
+          const onboardRes = await fetch(ANTIGRAVITY_CONFIG.onboardUserEndpoint, {
+            method: "POST",
+            headers: loadHeaders,
+            body: JSON.stringify({ tier_id: tierId, metadata }),
+            signal: AbortSignal.timeout(ANTIGRAVITY_ONBOARD_TIMEOUT_MS),
+          });
+          if (onboardRes.ok) {
+            const result = await onboardRes.json();
+            if (result.done === true) {
+              const provisioned = result.response?.cloudaicompanionProject;
+              projectId = String(typeof provisioned === "string" ? provisioned : provisioned?.id || "").trim();
+              break;
+            }
+          } else if (onboardRes.status !== 429 && onboardRes.status < 500) {
+            // A refusal (e.g. Google requiring a user-supplied GCP project) will
+            // not change on a retry; leave the project empty for the caller.
+            break;
+          }
+        } catch {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, ANTIGRAVITY_ONBOARD_POLL_MS));
+      }
     }
 
     return { userInfo, projectId };

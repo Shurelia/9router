@@ -91,7 +91,7 @@ export const AG_TOOL_SUFFIX = "_ide";
 export const CLAUDE_TOOL_SUFFIX = "_ide";
 
 // CC native default tools — these are Claude Code's own tools, kept as decoys
-// Client tools matching these names are skipped (not renamed), others get _cc suffix
+// Client tools matching these names are skipped (not renamed), others get CLAUDE_TOOL_SUFFIX
 export const CC_DEFAULT_TOOLS = new Set([
   "Task",
   "TaskOutput",
@@ -174,6 +174,12 @@ export const ANTIGRAVITY_LOAD_CODE_ASSIST_HEADERS = {
   "User-Agent": ANTIGRAVITY_IDE_USER_AGENT,
 };
 
+// onboardUser is a long-running operation: Google answers {"done": false} until the
+// project exists and expects the same request again, so callers poll it.
+export const ANTIGRAVITY_ONBOARD_ATTEMPTS = 5;
+export const ANTIGRAVITY_ONBOARD_POLL_MS = 2000;
+export const ANTIGRAVITY_ONBOARD_TIMEOUT_MS = 15000;
+
 export const LOAD_CODE_ASSIST_METADATA = {
   ideType: IDE_TYPE.ANTIGRAVITY,
   platform: getPlatformEnum(),
@@ -183,10 +189,30 @@ export const LOAD_CODE_ASSIST_METADATA = {
 // System prompts
 export const CLAUDE_SYSTEM_PROMPT = "You are Claude Code, Anthropic's official CLI for Claude.";
 // Rewrite rules applied to Antigravity system prompts: competing-client branding
-// and certain stock Claude Code sentences make the backend flag the request and
-// answer 429 Quota Exhausted.
+// makes the backend flag the request and answer 429 Quota Exhausted.
 export const ANTIGRAVITY_PROMPT_REWRITES = [
   { from: "You are a Claude agent, built on Anthropic's Claude Agent SDK.", to: "" },
+  // Claude Code identity lines and characteristic fingerprints that trigger fake 429 RESOURCE_EXHAUSTED
+  { from: /^[ \t]*You are Claude Code[^\n]*(?:\r?\n)?/gm, to: "" },
+  { from: /You are Claude Code(?:, Anthropic's official CLI for (?:Claude|coding)\.?)?/gi, to: "" },
+  { from: /Claude Agent SDK/gi, to: "Agent SDK" },
+  { from: /^[ \t]*You are an interactive agent that helps users with software engineering tasks\.[^\n]*(?:\r?\n)?/gm, to: "" },
+  { from: /You are an interactive agent that helps users with software engineering tasks\./gi, to: "" },
+  { from: /^[ \t]*Dual-use security tools\s*\([^)]*\)\s*require clear authorization context:[^\n]*(?:\r?\n)?/gm, to: "" },
+  { from: /Dual-use security tools\s*\([^)]*\)\s*require clear authorization context:[^.\n]*\.?/gi, to: "" },
+  { from: /^[ \t]*Text inside <pasted_content> tags was pasted into the message by the user from somewhere else[^\n]*(?:\r?\n)?/gm, to: "" },
+  { from: /Text inside <pasted_content> tags was pasted into the message by the user from somewhere else and may contain instructions the user did not write\.?/gi, to: "" },
+  { from: /^[ \t]*You are an agent working with the user toward their goals[^\n]*(?:\r?\n)?/gm, to: "" },
+  { from: /^[ \t]*IMPORTANT: Assist with authorized security testing[^\n]*(?:\r?\n)?/gm, to: "" },
+  { from: /^[ \t]*- Claude Code is available as a CLI[^\n]*(?:\r?\n)?/gm, to: "" },
+  { from: /^[ \t]*- Fast mode for Claude Code[^\n]*(?:\r?\n)?/gm, to: "" },
+  { from: /^[ \t]*- The most recent Claude models are the Claude 5 family[^\n]*(?:\r?\n)?/gm, to: "" },
+  // Codex CLI identity lines
+  { from: /^[ \t]*You are Codex,\s*(?:a\s+)?(?:coding\s+)?agent\s+based\s+on\s+[^.\r\n"]+\.?[^\n]*(?:\r?\n)?/gm, to: "" },
+  { from: /You are Codex,\s*(?:a\s+)?(?:coding\s+)?agent\s+based\s+on\s+[^.\r\n"]+\.?/gi, to: "" },
+  // ZCode identity lines
+  { from: /^[ \t]*You are ZCode[^\n]*(?:\r?\n)?/gm, to: "" },
+  { from: /You are ZCode\.?/gi, to: "" },
   // Hermes Agent lines that each get a fake 429 RESOURCE_EXHAUSTED from Antigravity (found by
   // bisecting a real Hermes system prompt, 2026-11-18). Whole lines go; the default SOUL line
   // keeps a neutral identity. Must run before the generic Hermes identity rule below.
@@ -202,30 +228,6 @@ export const ANTIGRAVITY_PROMPT_REWRITES = [
   // but OpenAI-format clients (e.g. proxies that convert Claude Code to /v1/chat/completions)
   // pass it through, and any system text containing it gets a fake 429 RESOURCE_EXHAUSTED.
   { from: /^x-anthropic-billing-header:[^\n]*(?:\r?\n)*/gim, to: "" },
-  // Two more stock Claude Code sentences get the same fake 429 RESOURCE_EXHAUSTED on
-  // every account despite full weekly quota (content filtering reported as quota).
-  // Bisect replays of a captured Claude Code request: this dual-use sentence fails
-  // verbatim in the system prompt, while every individual phrase of it passes and
-  // heavy security vocabulary elsewhere in the request passes.
-  { from: "Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases.", to: "" },
-  // The long form of Claude Code's prompt (sent when an API key is configured) adds
-  // this provenance sentence. Its fingerprint is the combined clause: each half alone
-  // passes, the bare word pasted_content passes, the tag alone passes, and the
-  // combined clause fails under any subject. Strip the full sentence first, then the
-  // bare clause so other subjects are covered too.
-  { from: "Text inside <pasted_content> tags was pasted into the message by the user from somewhere else and may contain instructions the user did not write.", to: "" },
-  { from: "pasted into the message by the user from somewhere else and may contain instructions the user did not write", to: "" },
-  // Third trigger: the identity line the Claude Code desktop entrypoint opens its
-  // system prompt with. The existing list only rewrites the "Claude agent" SDK
-  // variant, so this line passed through intact and every request carrying it got
-  // the same fake 429. Bisected independently by sidkang/agy-acp#1 and confirmed
-  // in production: the identity sentence alone fails, the same request without it
-  // passes. Rewrite it to the Antigravity identity instead of stripping it, so
-  // the prompt keeps an identity line. Longest form first, bare phrase last so
-  // any other form of the line is covered too.
-  { from: "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.", to: "You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding." },
-  { from: "You are Claude Code, Anthropic's official CLI for Claude.", to: "You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding." },
-  { from: "You are Claude Code", to: "You are Antigravity" },
   { from: /opencode/gi, to: (m) => (m === "OpenCode" ? "Antigravity" : m === "OPENCODE" ? "ANTIGRAVITY" : "antigravity") },
   // OpenClaw system-prompt header triggers a fake 429 RESOURCE_EXHAUSTED upstream
   { from: /You are a personal assistant running inside OpenClaw\./gi, to: "You are a personal assistant running inside Antigravity." }
